@@ -53,6 +53,7 @@
   .autoInfo { font-size: 12px; color: #22ff88; text-align: center; margin-bottom: 10px; }
   .offlineInfo { font-size: 12px; color: #ffcc00; text-align: center; margin-bottom: 10px; display: none; }
   .syncBadge { font-size: 11px; background: #0e2a1d; border: 1px solid #22ff88; color: #22ff88; padding: 4px 8px; border-radius: 20px; }
+  .debugBox { font-size: 11px; color: #888; text-align: center; margin-top: 6px; }
 </style>
 </head>
 <body>
@@ -87,8 +88,8 @@
 
   <div id="tabRanking" style="display:none;">
     <div id="adminInfo"></div>
-    <div class="card"><div id="rankingLista">Brak danych</div></div>
-    <button class="btnDark" onclick="pokazRanking()">Odśwież tabelę (wszyscy gracze)</button>
+    <div class="card"><div id="rankingLista">Brak danych</div><div class="debugBox" id="rankingDebug"></div></div>
+    <button class="btnDark" onclick="pokazRanking(true)">Odśwież tabelę (wszyscy gracze)</button>
   </div>
 
   <div id="tabMoje" style="display:none;">
@@ -132,20 +133,62 @@
 
   let user = JSON.parse(localStorage.getItem("scorezone_user") || "null");
   if (!user) window.location.href = "index.html";
+  // NAPRAWA: normalizuj email zawsze na małe litery, inaczej tabela się rozjeżdża
+  user.email = (user.email || "").toLowerCase().trim();
+  if (user.password) { /* hasło trzymamy tylko w localStorage, nie pokazujemy */ }
   document.getElementById("nick").innerText = user.nickname;
 
   const ADMIN_EMAILS = ["szczepanelo3200@gmail.com", "jszczepaniuk@icloud.com"];
   let czyAdmin = ADMIN_EMAILS.includes((user.email || "").toLowerCase().trim());
 
-  // Przy wejściu dopisz siebie do chmury - bez tego nie byłoby Cię w tabeli
-  (async () => {
+  function normEmail(e){ return (e||"").toString().toLowerCase().trim(); }
+  function nickZEmaila(email){
+    let e = normEmail(email);
+    let base = e.split("@")[0] || "Gracz";
+    return base.charAt(0).toUpperCase() + base.slice(1);
+  }
+
+  // NAPRAWA GŁÓWNA: dopisywanie siebie przy wejściu - z hasłem i onConflict
+  // Stary kod robił upsert bez hasła i bez onConflict, więc Supabase go odrzucał
+  // i nowa osoba nigdy nie trafiała do scorezone_users
+  async function zapewnijSiebieWBazie(){
     try {
-      await sb.from('scorezone_users').upsert({ email: user.email.toLowerCase(), nickname: user.nickname });
-      await sb.from('scorezone_points').upsert({ email: user.email.toLowerCase(), points: 0 }, { onConflict: 'email' });
+      let doZapisu = { email: normEmail(user.email), nickname: user.nickname };
+      // Jeśli w localStorage jest hasło, dopisz je - tabela wymaga password NOT NULL
+      if (user.password) doZapisu.password = user.password;
+      // Próba 1: pełny upsert z hasłem
+      let r1 = await sb.from('scorezone_users').upsert(doZapisu, { onConflict: 'email' });
+      // Jeśli tabela ma inne wymagania i upsert się wywalił, spróbuj bez hasła
+      // ale z zachowaniem starego hasła w bazie - wtedy zrobimy update tylko nicka
+      if (r1.error) {
+        // console.log("upsert user w1", r1.error.message);
+        // Sprawdź czy już istniejesz - jak tak, to nie musisz się dopisywać
+        let chk = await sb.from('scorezone_users').select('email').eq('email', normEmail(user.email)).maybeSingle();
+        if (!chk.data) {
+          // Nie ma Cię - spróbuj insert z placeholderem hasła, index.html potem nadpisze przy logowaniu
+          await sb.from('scorezone_users').insert({ email: normEmail(user.email), nickname: user.nickname, password: user.password || 'scorezone123' });
+        } else {
+          await sb.from('scorezone_users').update({ nickname: user.nickname }).eq('email', normEmail(user.email));
+        }
+      }
+      // Punkty - zawsze upewnij się że masz wiersz, inaczej nie widać Cię w rankingu
+      let rp = await sb.from('scorezone_points').upsert({ email: normEmail(user.email), points: 0 }, { onConflict: 'email' });
+      if (rp.error) {
+        let chkP = await sb.from('scorezone_points').select('email').eq('email', normEmail(user.email)).maybeSingle();
+        if (!chkP.data) await sb.from('scorezone_points').insert({ email: normEmail(user.email), points: 0 });
+      }
+      // Liga Ekstraklasa - dopisz się do members jak jest taka liga
+      try {
+        let lg = await sb.from('scorezone_leagues').select('*').eq('code', 'EKSTRA').maybeSingle();
+        if (lg.data && lg.data.members && !lg.data.members.map(normEmail).includes(normEmail(user.email))) {
+          await sb.from('scorezone_leagues').update({ members: [...lg.data.members, normEmail(user.email)] }).eq('id', lg.data.id);
+        }
+      } catch(e) {}
     } catch(e) {
       console.log("sync user", e.message);
     }
-  })();
+  }
+  zapewnijSiebieWBazie();
 
   function wyloguj() {
     localStorage.removeItem("scorezone_user");
@@ -186,7 +229,7 @@
     for (let item of q) {
       if (item.email === user.email) {
         try {
-          await sb.from('scorezone_picks').upsert({ email: item.email.toLowerCase(), match_id: item.meczId, pick: item.typ });
+          await sb.from('scorezone_picks').upsert({ email: normEmail(item.email), match_id: item.meczId, pick: item.typ });
         } catch(e) {}
       }
     }
@@ -245,9 +288,9 @@
   async function zmienPunkty(email, delta) {
     if (!czyAdmin) return;
     try {
-      const { data } = await sb.from('scorezone_points').select('*').eq('email', email.toLowerCase()).single();
+      const { data } = await sb.from('scorezone_points').select('*').eq('email', normEmail(email)).single();
       const nowa = Math.max(0, (data?.points || 0) + delta);
-      await sb.from('scorezone_points').upsert({ email: email.toLowerCase(), points: nowa });
+      await sb.from('scorezone_points').upsert({ email: normEmail(email), points: nowa }, { onConflict: 'email' });
     } catch(e) {
       alert("Błąd zapisu punktów: " + e.message);
     }
@@ -257,7 +300,7 @@
 
   async function ustawPunkty(email, val) {
     if (!czyAdmin) return;
-    await sb.from('scorezone_points').upsert({ email: email.toLowerCase(), points: Math.max(0, parseInt(val) || 0) });
+    await sb.from('scorezone_points').upsert({ email: normEmail(email), points: Math.max(0, parseInt(val) || 0) }, { onConflict: 'email' });
     pokazRanking();
   }
 
@@ -266,7 +309,7 @@
       const { data: allPicks } = await sb.from('scorezone_picks').select('*');
       const { data: allPoints } = await sb.from('scorezone_points').select('*');
       let pointsMap = {};
-      (allPoints || []).forEach(p => pointsMap[p.email] = p.points);
+      (allPoints || []).forEach(p => pointsMap[normEmail(p.email)] = p.points);
       let przeliczone = JSON.parse(localStorage.getItem("scorezone_przeliczone_1X2") || "{}");
       let zmieniono = false;
       for (let m of meczeCache) {
@@ -275,12 +318,13 @@
         if (!wynikTyp) continue;
         let picksForMatch = (allPicks || []).filter(p => String(p.match_id) === String(m.fixture.id));
         for (let p of picksForMatch) {
-          let klucz = p.email + "_" + m.fixture.id;
+          let klucz = normEmail(p.email) + "_" + m.fixture.id;
           if (przeliczone[klucz]) continue;
           let pkt = liczPunkty(p.pick, wynikTyp);
           if (pkt > 0) {
-            pointsMap[p.email] = (pointsMap[p.email] || 0) + pkt;
-            await sb.from('scorezone_points').upsert({ email: p.email, points: pointsMap[p.email] });
+            let em = normEmail(p.email);
+            pointsMap[em] = (pointsMap[em] || 0) + pkt;
+            await sb.from('scorezone_points').upsert({ email: em, points: pointsMap[em] }, { onConflict: 'email' });
           }
           przeliczone[klucz] = true;
           zmieniono = true;
@@ -308,11 +352,11 @@
       return;
     }
     let kod = generujKod();
-    let czlonkowie = [user.email.toLowerCase()];
+    let czlonkowie = [normEmail(user.email)];
     ADMIN_EMAILS.forEach(ae => {
-      if (!czlonkowie.includes(ae)) czlonkowie.push(ae);
+      if (!czlonkowie.includes(normEmail(ae))) czlonkowie.push(normEmail(ae));
     });
-    const { data, error } = await sb.from('scorezone_leagues').insert({ name: nazwa, code: kod, owner_email: user.email.toLowerCase(), members: czlonkowie }).select().single();
+    const { data, error } = await sb.from('scorezone_leagues').insert({ name: nazwa, code: kod, owner_email: normEmail(user.email), members: czlonkowie }).select().single();
     if (error) return alert("Błąd: " + error.message);
     document.getElementById("nazwaTabeli").value = "";
     alert("Stworzyłeś ligę '" + nazwa + "'! Kod: " + kod);
@@ -331,12 +375,12 @@
       alert("Nie ma ligi o takim kodzie");
       return;
     }
-    if (data.members.includes(user.email.toLowerCase())) {
+    if ((data.members||[]).map(normEmail).includes(normEmail(user.email))) {
       alert("Już jesteś w tej lidze");
       pokazSzczegolyTabeli(data.id);
       return;
     }
-    await sb.from('scorezone_leagues').update({ members: [...data.members, user.email.toLowerCase()] }).eq('id', data.id);
+    await sb.from('scorezone_leagues').update({ members: [...(data.members||[]), normEmail(user.email)] }).eq('id', data.id);
     document.getElementById("kodDolacz").value = "";
     alert("Dołączyłeś do '" + data.name + "'");
     pokazTabele();
@@ -346,7 +390,7 @@
   async function usunTabele(id) {
     const { data: t } = await sb.from('scorezone_leagues').select('*').eq('id', id).single();
     if (!t) return;
-    if (t.owner_email !== user.email.toLowerCase() && !czyAdmin) {
+    if (normEmail(t.owner_email) !== normEmail(user.email) && !czyAdmin) {
       alert("Tylko właściciel ligi może ją usunąć");
       return;
     }
@@ -364,7 +408,7 @@
     if (!confirm("Na pewno wyjść z tej ligi?")) return;
     const { data: t } = await sb.from('scorezone_leagues').select('*').eq('id', id).single();
     if (!t) return;
-    await sb.from('scorezone_leagues').update({ members: t.members.filter(e => e !== user.email.toLowerCase()) }).eq('id', id);
+    await sb.from('scorezone_leagues').update({ members: (t.members||[]).filter(e => normEmail(e) !== normEmail(user.email)) }).eq('id', id);
     wybranaTabelaId = null;
     document.getElementById("szczegolyTabeli").style.display = "none";
     pokazTabele();
@@ -372,40 +416,80 @@
 
   async function pokazTabele() {
     const { data: tabele } = await sb.from('scorezone_leagues').select('*').order('id', { ascending: false }).limit(200);
-    let moje = (tabele || []).filter(t => t.members.includes(user.email.toLowerCase()) || czyAdmin);
+    let moje = (tabele || []).filter(t => (t.members||[]).map(normEmail).includes(normEmail(user.email)) || czyAdmin);
     if (!moje.length) {
       document.getElementById("listaTabel").innerHTML = "Nie masz jeszcze żadnej ligi. Stwórz swoją albo dołącz kodem.";
       return;
     }
     document.getElementById("listaTabel").innerHTML = moje.map(t => `
       <div class="tabelaBox ${wybranaTabelaId === t.id ? "active" : ""}" onclick="pokazSzczegolyTabeli(${t.id})">
-        <b>${t.name}</b> <span class="small">- ${t.members.length} graczy - Kod: ${t.code}</span>
+        <b>${t.name}</b> <span class="small">- ${(t.members||[]).length} graczy - Kod: ${t.code}</span>
         <div class="small">Kliknij żeby zobaczyć ranking</div>
         <div style="margin-top:8px;display:flex;gap:6px;">
           <button class="btnRed" style="padding:6px 10px;font-size:12px;" onclick="event.stopPropagation(); usunTabele(${t.id})">Usuń ligę</button>
-          ${t.owner_email !== user.email.toLowerCase() ? `<button class="btnDark" style="padding:6px 10px;font-size:12px;width:auto;" onclick="event.stopPropagation(); wyjdzZTabeli(${t.id})">Wyjdź</button>` : ""}
+          ${normEmail(t.owner_email) !== normEmail(user.email) ? `<button class="btnDark" style="padding:6px 10px;font-size:12px;width:auto;" onclick="event.stopPropagation(); wyjdzZTabeli(${t.id})">Wyjdź</button>` : ""}
         </div>
       </div>`).join('');
+  }
+
+  // Wspólna funkcja budująca listę WSZYSTKICH graczy z 3 tabelek
+  // To jest serce naprawy - stary kod brał tylko scorezone_users
+  async function pobierzWszystkichGraczy(){
+    let users = [], punkty = [], ligi = [];
+    try { let r = await sb.from('scorezone_users').select('*').limit(1000); users = r.data || []; } catch(e){}
+    try { let r = await sb.from('scorezone_points').select('*').limit(1000); punkty = r.data || []; } catch(e){}
+    try { let r = await sb.from('scorezone_leagues').select('*').limit(200); ligi = r.data || []; } catch(e){}
+
+    let mapa = new Map();
+    // 1. z users - nicki
+    users.forEach(u => {
+      let em = normEmail(u.email);
+      if(!em) return;
+      mapa.set(em, { nick: u.nickname || nickZEmaila(em), email: em, pkt: 0 });
+    });
+    // 2. z points - punkty, nawet jak nie ma go w users
+    let pmap = {};
+    punkty.forEach(p => {
+      let em = normEmail(p.email);
+      if(!em) return;
+      pmap[em] = p.points || 0;
+      if(!mapa.has(em)) mapa.set(em, { nick: nickZEmaila(em), email: em, pkt: p.points || 0 });
+    });
+    // 3. z leagues members - każda nowa osoba co dołączyła do ligi
+    ligi.forEach(l => {
+      (l.members||[]).forEach(emRaw => {
+        let em = normEmail(emRaw);
+        if(!em) return;
+        if(!mapa.has(em)) mapa.set(em, { nick: nickZEmaila(em), email: em, pkt: pmap[em] || 0 });
+      });
+    });
+    // 4. na pewno ja - fallback, żeby nigdy nie było 0 jak baza muli
+    let ja = normEmail(user.email);
+    if(!mapa.has(ja)) mapa.set(ja, { nick: user.nickname, email: ja, pkt: pmap[ja] || 0 });
+
+    let lista = [...mapa.values()].map(x => ({ ...x, pkt: pmap[x.email] ?? x.pkt ?? 0 }));
+    lista.sort((a,b) => b.pkt - a.pkt);
+    return { lista, debug: `users:${users.length} points:${punkty.length} ligi:${ligi.length}` };
   }
 
   async function pokazSzczegolyTabeli(id) {
     wybranaTabelaId = id;
     const { data: t } = await sb.from('scorezone_leagues').select('*').eq('id', id).single();
     if (!t) return;
-    const { data: users } = await sb.from('scorezone_users').select('*');
-    const { data: punkty } = await sb.from('scorezone_points').select('*');
-    let pmap = {};
-    (punkty || []).forEach(p => pmap[p.email] = p.points);
-    let lista = t.members.map(email => {
-      let u = (users || []).find(x => x.email === email);
-      return { nick: u ? u.nickname : email, email, pkt: pmap[email] || 0 };
+    const { lista } = await pobierzWszystkichGraczy();
+    let pmapByEmail = {};
+    lista.forEach(x => pmapByEmail[x.email] = x.pkt);
+    let listaLiga = (t.members||[]).map(email => {
+      let em = normEmail(email);
+      let u = lista.find(x => x.email === em);
+      return { nick: u ? u.nick : nickZEmaila(em), email: em, pkt: pmapByEmail[em] || 0 };
     }).sort((a, b) => b.pkt - a.pkt);
     document.getElementById("szczegolyTabeli").style.display = "block";
     document.getElementById("nazwaWybranej").innerText = t.name;
     document.getElementById("kodWybranej").innerHTML = `<div class="kod">KOD ZAPROSZENIA: ${t.code}</div><p class="small" style="text-align:center">Wyślij ten kod kumplom, żeby dołączyli - bez limitu osób</p>`;
-    document.getElementById("czlonkowieWybranej").innerText = "Gracze (" + lista.length + "): " + lista.map(x => x.nick).join(", ");
-    document.getElementById("rankingWybranej").innerHTML = lista.map((x, i) => `<div class="row"><span>${i + 1}. ${x.nick} ${x.nick === user.nickname ? "(Ty)" : ""} <span class="small">${x.email === t.owner_email ? "właściciel" : ""}</span></span><b>${x.pkt} pkt</b></div>`).join('');
-    document.getElementById("akcjeTabeli").innerHTML = (t.owner_email === user.email.toLowerCase() || czyAdmin)
+    document.getElementById("czlonkowieWybranej").innerText = "Gracze (" + listaLiga.length + "): " + listaLiga.map(x => x.nick).join(", ");
+    document.getElementById("rankingWybranej").innerHTML = listaLiga.map((x, i) => `<div class="row"><span>${i + 1}. ${x.nick} ${x.nick === user.nickname ? "(Ty)" : ""} <span class="small">${normEmail(x.email) === normEmail(t.owner_email) ? "właściciel" : ""}</span></span><b>${x.pkt} pkt</b></div>`).join('');
+    document.getElementById("akcjeTabeli").innerHTML = (normEmail(t.owner_email) === normEmail(user.email) || czyAdmin)
       ? `<button class="btnRed" style="width:100%;padding:11px;" onclick="usunTabele(${t.id})">Usuń tę ligę</button>`
       : `<button class="btnDark" onclick="wyjdzZTabeli(${t.id})">Wyjdź z ligi</button>`;
     pokazTabele();
@@ -462,7 +546,7 @@
       console.log("offline mecze", e.message);
     }
     try {
-      const { data: picks } = await sb.from('scorezone_picks').select('*').eq('email', user.email.toLowerCase());
+      const { data: picks } = await sb.from('scorezone_picks').select('*').eq('email', normEmail(user.email));
       typyCache = {};
       (picks || []).forEach(p => typyCache[p.match_id] = p.pick);
       localStorage.setItem(kluczTypu(), JSON.stringify(typyCache));
@@ -473,6 +557,8 @@
     rysujAdminMecze();
     sprawdzWynikiAutomatycznie();
     setInterval(sprawdzWynikiAutomatycznie, 60000);
+    // Od razu odśwież licznik graczy na górze, żeby nie było 0
+    pokazRanking();
   }
 
   function uproscNazwe(n) {
@@ -606,7 +692,7 @@
     if (!navigator.onLine) zapiszDoKolejkiOffline(id, typ);
     else {
       try {
-        await sb.from('scorezone_picks').upsert({ email: user.email.toLowerCase(), match_id: id, pick: typ });
+        await sb.from('scorezone_picks').upsert({ email: normEmail(user.email), match_id: id, pick: typ });
       } catch(e) {
         zapiszDoKolejkiOffline(id, typ);
       }
@@ -626,7 +712,6 @@
       let mozna = czyMoznaObstawiac(m);
       let wynikTyp = wynikTypZGoli(m.goals.home, m.goals.away);
       let wynikTxt = "";
-      // TU JEST NAPRAWA WYNIKU - teraz zawsze pokazuje kto wygrał jak mecz skończony
       if (kon && wynikTyp) {
         wynikTxt = "Wynik: " + nazwaTypu(wynikTyp, m) + (m.goals.home !== null ? ` (${m.goals.home}:${m.goals.away})` : "");
       } else if (kon) {
@@ -665,19 +750,18 @@
     document.getElementById("listaMeczow").innerHTML = html || "Brak meczów";
   }
 
-  async function pokazRanking() {
+  async function pokazRanking(force) {
     try {
-      const { data: users } = await sb.from('scorezone_users').select('*').limit(1000);
-      const { data: punkty } = await sb.from('scorezone_points').select('*');
-      let pmap = {};
-      (punkty || []).forEach(p => pmap[p.email] = p.points);
-      let lista = (users || []).map(u => ({ nick: u.nickname, email: u.email, pkt: pmap[u.email] || 0 }));
-      lista.sort((a, b) => b.pkt - a.pkt);
+      // NAPRAWA: nie tylko users, tylko wszyscy gracze z 3 tabelek
+      const { lista, debug } = await pobierzWszystkichGraczy();
       document.getElementById("graczyCount").innerText = lista.length + " graczy";
       document.getElementById("adminInfo").innerHTML = `<div class="adminBox">Tabela Główna - Ekstraklasa - Trafiony typ 1X2 = 1 pkt - Wszyscy gracze (${lista.length})</div>`;
+      document.getElementById("rankingDebug").innerText = debug;
       let h = "";
       lista.forEach((x, i) => {
-        if (czyAdmin) h += `<div class="row"><span>${i + 1}. ${x.nick} ${x.nick === user.nickname ? "(Ty)" : ""}</span><div class="edytuj"><button onclick="zmienPunkty('${x.email}',-1)">-</button><input type="number" value="${x.pkt}" onchange="ustawPunkty('${x.email}',this.value)"><button class="plus" onclick="zmienPunkty('${x.email}',1)">+</button></div><b>${x.pkt} pkt</b></div>`;
+        // Escape nicka żeby cudzysłów nie rozwalał onclick
+        let safeEmail = x.email.replace(/'/g, "");
+        if (czyAdmin) h += `<div class="row"><span>${i + 1}. ${x.nick} ${x.nick === user.nickname ? "(Ty)" : ""}</span><div class="edytuj"><button onclick="zmienPunkty('${safeEmail}',-1)">-</button><input type="number" value="${x.pkt}" onchange="ustawPunkty('${safeEmail}',this.value)"><button class="plus" onclick="zmienPunkty('${safeEmail}',1)">+</button></div><b>${x.pkt} pkt</b></div>`;
         else h += `<div class="row"><span>${i + 1}. ${x.nick} ${x.nick === user.nickname ? "(Ty)" : ""}</span><b>${x.pkt} pkt</b></div>`;
       });
       document.getElementById("rankingLista").innerHTML = h || "Brak graczy - zaproś kumpli!";
