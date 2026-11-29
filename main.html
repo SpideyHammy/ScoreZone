@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>ScoreZone - Ekstraklasa</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <style>
     * { box-sizing: border-box; }
   body { font-family: Arial, sans-serif; background: #111; color: #fff; margin: 0; padding: 15px; }
@@ -51,6 +52,7 @@
   select.inputTxt { appearance: auto; }
   .autoInfo { font-size: 12px; color: #22ff88; text-align: center; margin-bottom: 10px; }
   .offlineInfo { font-size: 12px; color: #ffcc00; text-align: center; margin-bottom: 10px; display: none; }
+  .syncInfo { font-size: 11px; color: #22ff88; text-align: center; margin-bottom: 10px; }
 </style>
 </head>
 <body>
@@ -68,6 +70,7 @@
     Witaj, <b id="nick" style="color:#fff"></b> | Ekstraklasa
   </p>
   <div class="autoInfo" id="autoInfo">Auto-punkty wlaczone - Trafiony typ 1X2 = 1 pkt - Obstawianie zamyka sie o godzinie meczu</div>
+  <div class="syncInfo" id="syncInfo">☁️ Synchronizacja z chmurą włączona - gra bez limitu osób</div>
   <div class="offlineInfo" id="offlineInfo">Jestes OFFLINE - punkty i tak sie zaliczaja! Jak wroci internet, wszystko sie zsynchronizuje.</div>
 
   <div class="tabs">
@@ -119,6 +122,11 @@
 </div>
 
 <script>
+  // ===== NAPRAWA 1: SUPABASE - ZAMIAST TYLKO localStorage =====
+  const SUPABASE_URL = "https://rzwrkaxkaejniywxjxyq.supabase.co";
+  const SUPABASE_KEY = "sb_publishable_u_OyFkifaEC6zLeZpRnogw_Eu12g9TD";
+  const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+
   const DONATE_LINK = "https://tipply.pl/u/twoj-nick";
   document.getElementById("donateBtn").href = DONATE_LINK;
 
@@ -129,7 +137,20 @@
   // ADMIN TYLKO TE 2 MAILE - NIKT INNY
   const ADMIN_EMAILS = ["szczepanelo3200@gmail.com", "jszczepaniuk@icloud.com"];
   let czyAdmin = ADMIN_EMAILS.includes((user.email || "").toLowerCase().trim());
-  let adminEmail = ADMIN_EMAILS[0];
+
+  // NAPRAWA 2: REJESTRACJA W CHMURZE PRZY WEJSCIU - BEZ TEGO NIE BYLO WIDAC INNYCH GRACZY
+  async function zarejestrujWChmurze(){
+    try{
+      await sb.from('scorezone_users').upsert({email: user.email.toLowerCase().trim(), nickname: user.nickname});
+      await sb.from('scorezone_points').upsert({email: user.email.toLowerCase().trim(), points: 0}, {onConflict:'email'});
+      // dopisz wszystkich znanych z localStorage do chmury raz
+      let users = JSON.parse(localStorage.getItem("scorezone_users") || "[]");
+      for(let u of users){
+        await sb.from('scorezone_users').upsert({email: u.email.toLowerCase().trim(), nickname: u.nickname});
+      }
+    }catch(e){ console.log("Chmura chwilowo niedostepna, gram offline", e.message); }
+  }
+  zarejestrujWChmurze();
 
   function wyloguj() {
     localStorage.removeItem("scorezone_user");
@@ -150,6 +171,7 @@
     aktualizujStatusOffline();
     document.getElementById("autoInfo").innerText = "Wrociles online! Synchronizuje punkty...";
     syncOffline();
+    syncDoChmury();
     sprawdzWynikiAutomatycznie();
     setTimeout(()=>{ document.getElementById("autoInfo").innerText = "Auto-punkty wlaczone - Trafiony typ 1X2 = 1 pkt - Obstawianie zamyka sie o godzinie meczu"; }, 3000);
   });
@@ -173,13 +195,44 @@
     rysujMecze();
   }
 
+  // NAPRAWA 3: SYNC DO CHMURY - TO NAPRAWIA LIMIT OSOB
+  async function syncDoChmury(){
+    if(!navigator.onLine) return;
+    try{
+      let typy = pobierzTypy();
+      for(let meczId in typy){
+        await sb.from('scorezone_picks').upsert({email: user.email.toLowerCase().trim(), match_id: parseInt(meczId), pick: typy[meczId]});
+      }
+      let punkty = pobierzPunkty();
+      if(punkty[user.email] !== undefined){
+        await sb.from('scorezone_points').upsert({email: user.email.toLowerCase().trim(), points: punkty[user.email]});
+      }
+      // pobierz punkty innych z chmury i nadpisz lokalne
+      let {data} = await sb.from('scorezone_points').select('*').limit(1000);
+      if(data){
+        let p = pobierzPunkty();
+        data.forEach(r=>{ p[r.email]=r.points; });
+        zapiszPunkty(p);
+      }
+      let {data:usersChmura} = await sb.from('scorezone_users').select('*').limit(1000);
+      if(usersChmura && usersChmura.length){
+        let lokalni = JSON.parse(localStorage.getItem("scorezone_users") || "[]");
+        usersChmura.forEach(c=>{
+          if(!lokalni.find(l=>l.email.toLowerCase()===c.email.toLowerCase())) lokalni.push({email:c.email, nickname:c.nickname});
+        });
+        localStorage.setItem("scorezone_users", JSON.stringify(lokalni));
+      }
+      pokazRanking();
+    }catch(e){ console.log("Sync chmura:", e.message); }
+  }
+
   function pokazTab(k) {
     let tabs = ["mecze", "ranking", "moje", "tabele"];
     tabs.forEach(t => {
       document.getElementById("tab" + t[0].toUpperCase() + t.slice(1)).style.display = t === k ? "block" : "none";
       document.getElementById("t" + t[0].toUpperCase() + t.slice(1)).classList.toggle("active", t === k);
     });
-    if (k === "ranking") pokazRanking();
+    if (k === "ranking") { syncDoChmury(); pokazRanking(); }
     if (k === "moje") pokazMoje();
     if (k === "tabele") pokazTabele();
   }
@@ -211,32 +264,45 @@
     return new Date() < new Date(m.fixture.date);
   }
 
-  function zmienPunkty(email, delta) {
+  // NAPRAWA 4: ZMIANA PUNKTOW TEZ DO CHMURY, NIE TYLKO LOKALNIE
+  async function zmienPunkty(email, delta) {
     if (!czyAdmin) return;
     let p = pobierzPunkty();
     p[email] = Math.max(0, (p[email] || 0) + delta);
     zapiszPunkty(p);
+    if(navigator.onLine) await sb.from('scorezone_points').upsert({email: email.toLowerCase().trim(), points: p[email]});
     pokazRanking();
     if (wybranaTabelaId) pokazSzczegolyTabeli(wybranaTabelaId);
   }
 
-  function ustawPunkty(email, val) {
+  async function ustawPunkty(email, val) {
     if (!czyAdmin) return;
     let p = pobierzPunkty();
     p[email] = Math.max(0, parseInt(val) || 0);
     zapiszPunkty(p);
+    if(navigator.onLine) await sb.from('scorezone_points').upsert({email: email.toLowerCase().trim(), points: p[email]});
     pokazRanking();
     if (wybranaTabelaId) pokazSzczegolyTabeli(wybranaTabelaId);
   }
 
-  function przeliczAuto() {
+  async function przeliczAuto() {
     let p = pobierzPunkty();
     let users = JSON.parse(localStorage.getItem("scorezone_users") || "[]");
+    // NAPRAWA 5: JAK NIE MA LISTY USEROW, TO WEZ Z CHMURY
+    if(!users.length){
+      let {data} = await sb.from('scorezone_users').select('*').limit(1000);
+      if(data) { users = data.map(u=>({email:u.email, nickname:u.nickname})); localStorage.setItem("scorezone_users", JSON.stringify(users)); }
+    }
     let przeliczone = JSON.parse(localStorage.getItem("scorezone_przeliczone_1X2") || "{}");
     let zmieniono = false;
-    users.forEach(u => {
+    for(let u of users){
       let t = JSON.parse(localStorage.getItem("scorezone_typy_1X2_" + u.email) || "{}");
-      meczeCache.forEach(m => {
+      // jak to nie moj typ, sprobuj z chmury
+      if(Object.keys(t).length===0 && u.email!==user.email && navigator.onLine){
+        let {data} = await sb.from('scorezone_picks').select('*').eq('email', u.email.toLowerCase());
+        if(data) data.forEach(r=>{ t[r.match_id]=r.pick; });
+      }
+      for(let m of meczeCache){
         let kon = m.fixture.status.short === "FT";
         let klucz = u.email + "_" + m.fixture.id;
         let wynikTyp = wynikTypZGoli(m.goals.home, m.goals.away);
@@ -245,9 +311,10 @@
           p[u.email] = (p[u.email] || 0) + pkt;
           przeliczone[klucz] = true;
           zmieniono = true;
+          if(navigator.onLine) await sb.from('scorezone_points').upsert({email: u.email.toLowerCase().trim(), points: p[u.email]});
         }
-      });
-    });
+      }
+    }
     if (zmieniono) {
       zapiszPunkty(p);
       localStorage.setItem("scorezone_przeliczone_1X2", JSON.stringify(przeliczone));
@@ -282,7 +349,8 @@
     return kod;
   }
 
-  function stworzTabele() {
+  // NAPRAWA 6: LIGI TEZ DO CHMURY
+  async function stworzTabele() {
     let nazwa = document.getElementById("nazwaTabeli").value.trim();
     if (!nazwa) { alert("Wpisz nazwe ligi"); return; }
     let tabele = pobierzTabele();
@@ -291,15 +359,35 @@
     let nowa = { id: Date.now(), nazwa: nazwa, kod: generujKod(), wlasciciel: user.email, czlonkowie: czlonkowie };
     tabele.push(nowa);
     zapiszTabele(tabele);
+    if(navigator.onLine){
+      await sb.from('scorezone_leagues').insert({name: nazwa, code: nowa.kod, owner_email: user.email.toLowerCase().trim(), members: czlonkowie.map(e=>e.toLowerCase().trim())});
+    }
     document.getElementById("nazwaTabeli").value = "";
     alert("Stworzyles lige '" + nazwa + "'! Kod: " + nowa.kod);
     pokazTabele();
     pokazSzczegolyTabeli(nowa.id);
   }
 
-  function dolaczDoTabeli() {
+  async function dolaczDoTabeli() {
     let kod = document.getElementById("kodDolacz").value.trim().toUpperCase();
     if (!kod) { alert("Wpisz kod"); return; }
+    // najpierw chmura, potem lokalnie
+    if(navigator.onLine){
+      let {data} = await sb.from('scorezone_leagues').select('*').eq('code', kod).single();
+      if(data){
+        let members = data.members || [];
+        if(!members.includes(user.email.toLowerCase().trim())) members.push(user.email.toLowerCase().trim());
+        await sb.from('scorezone_leagues').update({members}).eq('id', data.id);
+        // dopisz lokalnie zeby od razu bylo widac
+        let tabele = pobierzTabele();
+        if(!tabele.find(t=>t.kod===kod)) tabele.push({id: data.id, nazwa: data.name, kod: data.code, wlasciciel: data.owner_email, czlonkowie: members});
+        else { let t=tabele.find(t=>t.kod===kod); if(!t.czlonkowie.includes(user.email)) t.czlonkowie.push(user.email); }
+        zapiszTabele(tabele);
+        document.getElementById("kodDolacz").value = "";
+        alert("Dolaczyles do '" + data.name + "'");
+        pokazTabele(); pokazSzczegolyTabeli(data.id); return;
+      }
+    }
     let tabele = pobierzTabele();
     let znaleziona = tabele.find(t => t.kod === kod);
     if (!znaleziona) { alert("Nie ma ligi o takim kodzie"); return; }
@@ -320,6 +408,7 @@
     if (!confirm("Na pewno usunac lige '" + t.nazwa + "'? Wszyscy gracze straca do niej dostep.")) return;
     tabele = tabele.filter(x => x.id !== id);
     zapiszTabele(tabele);
+    if(navigator.onLine) sb.from('scorezone_leagues').delete().eq('code', t.kod);
     if (wybranaTabelaId === id) {
       wybranaTabelaId = null;
       document.getElementById("szczegolyTabeli").style.display = "none";
@@ -335,15 +424,27 @@
     if (!t) return;
     t.czlonkowie = t.czlonkowie.filter(e => e !== user.email);
     zapiszTabele(tabele);
+    if(navigator.onLine) sb.from('scorezone_leagues').select('*').eq('code', t.kod).single().then(({data})=>{ if(data){ let m=(data.members||[]).filter(e=>e.toLowerCase()!==user.email.toLowerCase()); sb.from('scorezone_leagues').update({members:m}).eq('id', data.id); }});
     wybranaTabelaId = null;
     document.getElementById("szczegolyTabeli").style.display = "none";
     pokazTabele();
   }
 
-  function pokazTabele() {
+  async function pokazTabele() {
     dopiszAdminaDoWszystkich();
+    // NAPRAWA: DOCIAGNIJ LIGI Z CHMURY - BEZ TEGO KOLEGA NIE WIDZIAL TWOJEJ LIGI
+    if(navigator.onLine){
+      let {data} = await sb.from('scorezone_leagues').select('*').limit(500);
+      if(data){
+        let lokalne = pobierzTabele();
+        data.forEach(c=>{
+          if(!lokalne.find(l=>l.kod===c.code)) lokalne.push({id: c.id, nazwa: c.name, kod: c.code, wlasciciel: c.owner_email, czlonkowie: c.members||[]});
+        });
+        zapiszTabele(lokalne);
+      }
+    }
     let tabele = pobierzTabele();
-    let moje = czyAdmin ? tabele : tabele.filter(t => t.czlonkowie.includes(user.email));
+    let moje = czyAdmin ? tabele : tabele.filter(t => t.czlonkowie.includes(user.email) || t.czlonkowie.map(e=>String(e).toLowerCase()).includes(user.email.toLowerCase()));
     if (!moje.length) {
       document.getElementById("listaTabel").innerHTML = "Nie masz jeszcze zadnej ligi. Stworz swoja albo dolacz kodem.";
       return;
@@ -371,8 +472,8 @@
     let users = JSON.parse(localStorage.getItem("scorezone_users") || "[]");
     let punkty = pobierzPunkty();
     let lista = t.czlonkowie.map(email => {
-      let u = users.find(x => x.email === email);
-      return { nick: u ? u.nickname : email, email: email, pkt: punkty[email] || 0 };
+      let u = users.find(x => x.email.toLowerCase() === String(email).toLowerCase());
+      return { nick: u ? u.nickname : email, email: email, pkt: punkty[email] || punkty[String(email).toLowerCase()] || 0 };
     });
     lista.sort((a, b) => b.pkt - a.pkt);
     document.getElementById("szczegolyTabeli").style.display = "block";
@@ -440,18 +541,37 @@
     }
     return zapisane;
   }
-  function zapiszMecze() {
+  async function zapiszMecze() {
     localStorage.setItem("scorezone_mecze_PRAWDZIWE", JSON.stringify(meczeCache));
+    // NAPRAWA 7: MECZE TEZ DO CHMURY
+    if(navigator.onLine){
+      for(let m of meczeCache){
+        await sb.from('scorezone_matches').upsert({id: m.fixture.id, home: m.teams.home.name, away: m.teams.away.name, date: m.fixture.date, home_goals: m.goals.home, away_goals: m.goals.away, status: m.fixture.status.short});
+      }
+    }
   }
 
-  function ladujMecze() {
-    meczeCache = pobierzMeczeZapisane().sort((a, b) => new Date(a.fixture.date) - new Date(b.fixture.date));
-    przeliczAuto();
+  async function ladujMecze() {
+    // najpierw sprobuj z chmury - zeby wszyscy mieli te same mecze
+    if(navigator.onLine){
+      let {data} = await sb.from('scorezone_matches').select('*').order('date').limit(500);
+      if(data && data.length){
+        meczeCache = data.map(r=>({fixture:{id:r.id, date:r.date, status:{short:r.status||'NS'}}, teams:{home:{name:r.home}, away:{name:r.away}}, goals:{home:r.home_goals, away:r.away_goals}}));
+        localStorage.setItem("scorezone_mecze_PRAWDZIWE", JSON.stringify(meczeCache));
+      } else {
+        meczeCache = pobierzMeczeZapisane().sort((a, b) => new Date(a.fixture.date) - new Date(b.fixture.date));
+        await zapiszMecze();
+      }
+    } else {
+      meczeCache = pobierzMeczeZapisane().sort((a, b) => new Date(a.fixture.date) - new Date(b.fixture.date));
+    }
+    await przeliczAuto();
     rysujMecze();
     rysujAdminMecze();
     sprawdzWynikiAutomatycznie();
     setInterval(sprawdzWynikiAutomatycznie, 60000);
     setInterval(rysujMecze, 30000);
+    setInterval(syncDoChmury, 30000);
   }
 
   function uproscNazwe(n) {
@@ -492,8 +612,8 @@
         }
       });
       if (zmieniono) {
-        zapiszMecze();
-        przeliczAuto();
+        await zapiszMecze();
+        await przeliczAuto();
         rysujMecze();
         document.getElementById("autoInfo").innerText = "Wyniki zaktualizowane automatycznie! Punkty dodane.";
       }
@@ -520,7 +640,7 @@
     </div>`;
   }
 
-  function adminDodajMecz() {
+  async function adminDodajMecz() {
     let dom = document.getElementById("admDom").value;
     let gosc = document.getElementById("admGosc").value;
     let data = document.getElementById("admData").value;
@@ -532,39 +652,40 @@
       goals: { home: null, away: null }
     });
     meczeCache.sort((a, b) => new Date(a.fixture.date) - new Date(b.fixture.date));
-    zapiszMecze();
+    await zapiszMecze();
     rysujMecze();
     alert("Dodano mecz: " + dom + " - " + gosc);
   }
 
-  function adminPrzywrocKolejke() {
+  async function adminPrzywrocKolejke() {
     if (!confirm("Przywrocic prawdziwa kolejke? Twoje dodane mecze zostana zastapione.")) return;
     meczeCache = domyslneMecze();
-    zapiszMecze();
+    await zapiszMecze();
     rysujMecze();
   }
 
-  function adminZakonczMecz(id, typ) {
+  async function adminZakonczMecz(id, typ) {
     let m = meczeCache.find(x => x.fixture.id === id);
     if (!m) return;
     if (typ === "1") { m.goals.home = 1; m.goals.away = 0; }
     if (typ === "X") { m.goals.home = 1; m.goals.away = 1; }
     if (typ === "2") { m.goals.home = 0; m.goals.away = 1; }
     m.fixture.status.short = "FT";
-    zapiszMecze();
-    przeliczAuto();
+    await zapiszMecze();
+    await przeliczAuto();
     rysujMecze();
     alert("Mecz zakonczony: " + nazwaTypu(typ, m) + " - punkty policzone!");
   }
 
-  function adminUsunMecz(id) {
+  async function adminUsunMecz(id) {
     if (!confirm("Usunac ten mecz?")) return;
     meczeCache = meczeCache.filter(x => x.fixture.id !== id);
-    zapiszMecze();
+    await zapiszMecze();
+    if(navigator.onLine) await sb.from('scorezone_matches').delete().eq('id', id);
     rysujMecze();
   }
 
-  function obstaw(id, typ) {
+  async function obstaw(id, typ) {
     let m = meczeCache.find(x => x.fixture.id === id);
     if (!m) return;
     if (!czyMoznaObstawiac(m)) {
@@ -576,6 +697,10 @@
     t[id] = typ;
     zapiszTypy(t);
     if(!navigator.onLine) zapiszDoKolejkiOffline(id, typ);
+    // NAPRAWA 8: OD RAZU DO CHMURY, NIE CZEKAJ NA SYNC
+    if(navigator.onLine){
+      await sb.from('scorezone_picks').upsert({email: user.email.toLowerCase().trim(), match_id: id, pick: typ});
+    }
     rysujMecze();
   }
 
@@ -646,13 +771,23 @@
     document.getElementById("listaMeczow").innerHTML = html || "Brak meczow";
   }
 
-  function pokazRanking() {
+  async function pokazRanking() {
+    // NAPRAWA 9: RANKING Z CHMURY, NIE TYLKO Z TEGO TELEFONU
     let users = JSON.parse(localStorage.getItem("scorezone_users") || "[]");
+    if(navigator.onLine){
+      let {data} = await sb.from('scorezone_users').select('*').limit(1000);
+      if(data && data.length){
+        users = data.map(u=>({nickname:u.nickname, email:u.email}));
+        localStorage.setItem("scorezone_users", JSON.stringify(users));
+        let {data:pts} = await sb.from('scorezone_points').select('*').limit(1000);
+        if(pts){ let p=pobierzPunkty(); pts.forEach(r=>p[r.email]=r.points); zapiszPunkty(p); }
+      }
+    }
     if (!users.length) users = [{ nickname: user.nickname, email: user.email }];
     let punkty = pobierzPunkty();
-    let lista = users.map(u => ({ nick: u.nickname, email: u.email, pkt: punkty[u.email] || 0 }));
+    let lista = users.map(u => ({ nick: u.nickname, email: u.email, pkt: punkty[u.email] || punkty[String(u.email).toLowerCase()] || 0 }));
     lista.sort((a, b) => b.pkt - a.pkt);
-    document.getElementById("adminInfo").innerHTML = `<div class="adminBox">Tabela Glowna - Ekstraklasa - Trafiony typ 1X2 = 1 pkt</div>`;
+    document.getElementById("adminInfo").innerHTML = `<div class="adminBox">Tabela Glowna - Ekstraklasa - Trafiony typ 1X2 = 1 pkt - Graczy: ${lista.length} - bez limitu!</div>`;
     let h = "";
     lista.forEach((x, i) => {
       if (czyAdmin) h += `<div class="row"><span>${i + 1}. ${x.nick} ${x.nick === user.nickname ? "(Ty)" : ""}</span><div class="edytuj"><button onclick="zmienPunkty('${x.email}',-1)">-</button><input type="number" value="${x.pkt}" onchange="ustawPunkty('${x.email}',this.value)"><button class="plus" onclick="zmienPunkty('${x.email}',1)">+</button></div><b>${x.pkt} pkt</b></div>`;
